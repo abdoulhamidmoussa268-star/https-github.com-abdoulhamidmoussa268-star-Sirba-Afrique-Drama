@@ -8,7 +8,8 @@ module.exports = async (req, res) => {
   if (L.keyMode(e.key) !== e.mode) return L.send(res, 503, { error: 'key_mode_mismatch', message: 'La clé SasPay ne correspond pas à l’environnement sélectionné.' });
   if (!cache.v || Date.now() - cache.t > 300000) {
     const [c, r] = await Promise.all([L.saspay('GET', '/countries/'), L.saspay('GET', '/pricing/my-rates/')]);
-    if (!r.ok) return L.send(res, 502, { error: 'provider', message: 'Moyens de paiement indisponibles pour le moment.' });
+    if (!r.ok) { L.logDiag('pay_methods_provider_error', r.error && r.error.code); return L.send(res, 502, { error: 'provider', message: 'Moyens de paiement indisponibles pour le moment.' }); }
+    if (!c.ok) { L.logDiag('pay_methods_countries_error', c.error && c.error.code); return L.send(res, 502, { error: 'provider', message: 'Moyens de paiement indisponibles pour le moment.' }); }
     cache = { t: Date.now(), v: L.normalizeMethods(c.ok ? c.data : [], r.data) };
   }
   L.send(res, 200, { ...cache.v, checkout: e.checkout });

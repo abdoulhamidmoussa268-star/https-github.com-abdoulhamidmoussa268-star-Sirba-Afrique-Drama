@@ -4,7 +4,7 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') return L.send(res, 405, { error: 'method' });
   const u = await L.userFromToken(L.bearer(req)); if (!u) return L.send(res, 401, { error: 'auth' });
   const b = await L.readJson(req); if (!b) return L.send(res, 400, { error: 'json' });
-  const e = L.env(); if (!e.key || !e.srv || !e.whs || !e.app) return L.send(res, 503, { error: 'not_configured', message: 'Paiement non configuré : clé SasPay, secret webhook, adresse du site et clé serveur Supabase requis.' });
+  const e = L.env(), cfg = L.configStatus(); if (!cfg.configured) return L.send(res, 503, { error: 'not_configured', message: 'Paiement non configuré : clé SasPay, secret webhook, adresse du site et clé serveur Supabase requis.', missing: cfg.missing });
   if (L.keyMode(e.key) !== e.mode) return L.send(res, 503, { error: 'key_mode_mismatch', message: 'La clé SasPay ne correspond pas à l’environnement sélectionné. Aucun paiement n’a été lancé.' });
   const mode = b.mode === 'checkout' ? 'checkout' : 'softpay';
   if (b.terms !== true) return L.send(res, 400, { error: 'terms', message: 'Accepte les conditions pour continuer.' });
@@ -32,8 +32,14 @@ module.exports = async (req, res) => {
     r = await L.saspay('POST', '/checkout-sessions/', { amount: L.fmtAmount(Number(order.amount_xof)), currency: order.currency, description: desc, customer_email: u.email, customer_name: name.slice(0, 80), return_url: e.app + '/#/pay/' + order.reference, fee_charge_mode: e.fee, metadata: { order_ref: order.reference } }, L.idemKey(order.reference, 'checkout'));
     pid = r.ok && r.data && r.data.id ? 'cs:' + r.data.id : null;
   }
-  if (!r.ok || !pid) { const code = r.error && r.error.code; return L.send(res, r.status === 429 ? 429 : 422, { error: code || 'provider', message: code === 'prepayment_otp_missing' ? 'Un code OTP est requis pour ce réseau.' : 'Le paiement n’a pas pu être lancé. Vérifie le numéro et le réseau.' }); }
+  if (!r.ok || !pid) { const code = r.error && r.error.code; L.logDiag('pay_init_provider_error', code || 'provider'); return L.send(res, r.status === 429 ? 429 : 422, { error: code || 'provider', message: code === 'prepayment_otp_missing' ? 'Un code OTP est requis pour ce réseau.' : 'Le paiement n’a pas pu être lancé. Vérifie le numéro et le réseau.' }); }
   const url = (r.data && r.data.checkout_url) || '';
-  try { await L.rpc('attach_payment', { ref: order.reference, pid: String(pid), url }); } catch (x) { return L.send(res, 500, { error: 'attach' }); }
+  if (mode === 'checkout' && !url) {
+    // Sans URL de paiement hébergé, l'utilisateur ne peut pas payer : on ne
+    // rattache pas la session, la commande reste réutilisable pour un nouvel essai.
+    L.logDiag('checkout_url_missing', 'pay-init');
+    return L.send(res, 422, { error: 'checkout_unavailable', message: 'Le paiement hébergé n’a pas renvoyé de lien de paiement. Réessaie dans quelques instants.' });
+  }
+  try { await L.rpc('attach_payment', { ref: order.reference, pid: String(pid), url }); } catch (x) { L.logDiag('attach_error', 'pay-init'); return L.send(res, 500, { error: 'attach' }); }
   L.send(res, 200, { order_ref: order.reference, status: 'PENDING', checkout_url: url || null });
 };

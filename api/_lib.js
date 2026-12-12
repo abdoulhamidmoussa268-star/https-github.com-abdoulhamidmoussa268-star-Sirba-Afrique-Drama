@@ -14,10 +14,28 @@ const env = () => ({
   checkout: process.env.SASPAY_ENABLE_CHECKOUT === '1'
 });
 const keyMode = key => key.startsWith('sk_test_') ? 'sandbox' : key.startsWith('sk_live_') ? 'production' : 'unknown';
+// Journal serveur : codes et contexte uniquement, jamais de secret, de corps brut,
+// d'en-tête d'autorisation, de téléphone ou d'adresse e-mail.
+const logDiag = (code, context) => { try { console.error(JSON.stringify({ sirba: 'payment', code, context: context || null, at: new Date().toISOString() })); } catch (e) {} };
+// État de configuration sans jamais exposer une valeur secrète.
+const configStatus = () => {
+  const e = env();
+  const missing = [];
+  if (!e.key) missing.push('SASPAY_API_KEY');
+  if (!e.whs) missing.push('SASPAY_WEBHOOK_SECRET');
+  if (!e.app) missing.push('APP_URL');
+  if (!e.srv) missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  if (!process.env.SUPABASE_URL) missing.push('SUPABASE_URL');
+  return { configured: missing.length === 0, missing, keyMode: !e.key ? null : keyMode(e.key), environment: e.mode, environmentMatchesKey: !!e.key && keyMode(e.key) === e.mode, webhookSecretConfigured: !!e.whs, appUrlConfigured: !!e.app, supabaseUrlConfigured: !!process.env.SUPABASE_URL, serviceKeyConfigured: !!e.srv, feeMode: e.fee, checkoutEnabled: e.checkout, webhookUrl: (e.app || '') + '/api/saspay-webhook' };
+};
 const send = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store'); res.end(JSON.stringify(obj)); };
 const readRaw = async req => {
   if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
   if (typeof req.body === 'string') return req.body;
+  // Corps déjà analysé par la plateforme : la re-sérialisation ne restitue pas
+  // forcément l'octet exact signé par SasPay ; la signature échouera alors
+  // (comportement sûr), et la vérification de secours de pay-status reste possible.
+  if (req.body && typeof req.body === 'object') return JSON.stringify(req.body);
   const chunks = []; for await (const c of req) chunks.push(Buffer.from(c)); return Buffer.concat(chunks).toString('utf8');
 };
 const readJson = async req => { if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return req.body; try { return JSON.parse(await readRaw(req) || '{}'); } catch (e) { return null; } };
@@ -63,20 +81,42 @@ function webhookIsValid(raw, signature, timestamp, secret, nowSec = Math.floor(D
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// Identifiant stocké pour un paiement hébergé : « cs:<id de session> ».
+// L'API de vérification SasPay est interrogée avec l'identifiant sans préfixe ;
+// l'identifiant stocké, lui, est conservé tel quel pour la RPC confirm_payment,
+// qui exige l'égalité avec provider_payment_id (contrat base de données inchangé).
+const verifyId = pid => String(pid || '').startsWith('cs:') ? String(pid).slice(3) : String(pid || '');
+const normalizeStatus = s => {
+  const v = String(s || '').toUpperCase().trim();
+  if (['SUCCESS', 'SUCCEEDED', 'COMPLETED', 'PAID', 'SUCCESSFUL'].includes(v)) return 'SUCCESS';
+  if (['FAILED', 'FAILURE'].includes(v)) return 'FAILED';
+  if (['CANCELLED', 'CANCELED', 'CANCELLED_BY_USER'].includes(v)) return 'CANCELLED';
+  if (['PENDING', 'PROCESSING', 'AWAITING', 'AWAITING_PAYMENT', 'IN_PROGRESS'].includes(v)) return 'PENDING';
+  return v || '';
+};
+
 // --- Vérification d'un paiement + livraison (une seule fois, garantie par la base)
 async function verifyPayment(pid) {
-  const r = await saspay('GET', '/payments/' + encodeURIComponent(pid) + '/verify/');
-  if (!r.ok) return { error: r.error, httpStatus: r.status };
-  const d = r.data || {}, amounts = d.amounts || {};
-  // La réponse SasPay peut exposer les montants à plat ou dans `amounts`.
-  // `amount` est le montant demandé, pas le net encaissé.
-  const amount = num(d.requested_amount ?? amounts.requested ?? d.amount);
-  const charged = num(d.debited_amount ?? d.charged ?? amounts.charged);
-  const net = num(d.net_amount ?? amounts.net);
-  return { status: String(d.status || '').toUpperCase(), net, charged, amount, cur: String(d.currency || '').toUpperCase(), raw: d };
+  const id = verifyId(pid);
+  if (!id) return { error: { code: 'payment_id_missing', message: 'Identifiant de paiement manquant' }, httpStatus: 0, status: '' };
+  const r = await saspay('GET', '/payments/' + encodeURIComponent(id) + '/verify/');
+  if (!r.ok) return { error: r.error, httpStatus: r.status, status: '' };
+  // La réponse réelle de SasPay n'est pas documentée dans le dépôt : on lit
+  // les formes connues (plate, imbriquée, enveloppe) sans inventer de champ.
+  let d = r.data || {};
+  if (d && typeof d === 'object' && !d.status && d.data && typeof d.data === 'object') d = d.data;
+  const inner = (d.payment && typeof d.payment === 'object') ? d.payment : (d.checkout_session && typeof d.checkout_session === 'object' ? d.checkout_session : d);
+  const amounts = (inner.amounts && typeof inner.amounts === 'object') ? inner.amounts : {};
+  const amount = num(inner.requested_amount ?? inner.requested ?? inner.total_amount ?? amounts.requested ?? amounts.requested_amount ?? amounts.total ?? inner.amount);
+  const charged = num(inner.debited_amount ?? inner.charged_amount ?? inner.paid_amount ?? inner.charged ?? amounts.charged ?? amounts.charged_amount ?? amounts.debited);
+  const net = num(inner.net_amount ?? inner.net ?? amounts.net ?? amounts.net_amount);
+  const cur = String(inner.currency || inner.currency_code || amounts.currency || '').toUpperCase();
+  const status = normalizeStatus(inner.status ?? inner.state ?? inner.payment_status ?? d.status);
+  if (!status) return { error: { code: 'provider_status_missing', message: 'Réponse SasPay sans statut' }, httpStatus: r.status, status: '' };
+  return { status, net, charged, amount, cur, raw: d, verifiedPid: id };
 }
 async function finalize(order, v) {
-  if (v.error) return 'verify_error';
+  if (v.error) { logDiag('verify_error', (v.error && v.error.code) || 'verify_error'); return 'verify_error'; }
   if (v.status === 'SUCCESS') {
     if (!v.cur) return 'currency_missing';
     if (v.cur !== order.currency) return 'currency_mismatch';
@@ -87,11 +127,16 @@ async function finalize(order, v) {
     if (v.charged + 0.001 < Number(order.amount_xof)) return 'charged_amount_mismatch';
     if (v.net === null || v.net <= 0) return 'net_amount_missing';
     if (v.net > v.charged || v.net > Number(order.amount_xof)) return 'net_amount_mismatch';
-    return await rpc('confirm_payment', { ref: order.reference, pid: order.provider_payment_id, charged: v.charged, net: v.net, cur: v.cur, raw: { status: v.status, net_amount: v.net, charged: v.charged, amount: v.amount, currency: v.cur } });
+    try { return await rpc('confirm_payment', { ref: order.reference, pid: order.provider_payment_id, charged: v.charged, net: v.net, cur: v.cur, raw: { status: v.status, net_amount: v.net, charged: v.charged, amount: v.amount, currency: v.cur } }); }
+    catch (x) { logDiag('confirm_rpc_error', 'confirm_payment'); return 'confirm_error'; }
   }
-  if (v.status === 'FAILED') { await rpc('fail_payment', { ref: order.reference, st: 'failed' }); return 'failed'; }
-  if (v.status === 'CANCELLED' || v.status === 'CANCELED') { await rpc('fail_payment', { ref: order.reference, st: 'cancelled' }); return 'cancelled'; }
-  return 'pending';
+  if (v.status === 'FAILED') { try { await rpc('fail_payment', { ref: order.reference, st: 'failed' }); } catch (x) { logDiag('fail_rpc_error', 'fail_payment'); return 'fail_error'; } return 'failed'; }
+  if (v.status === 'CANCELLED' || v.status === 'CANCELED') { try { await rpc('fail_payment', { ref: order.reference, st: 'cancelled' }); } catch (x) { logDiag('fail_rpc_error', 'fail_payment'); return 'fail_error'; } return 'cancelled'; }
+  if (v.status === 'PENDING') return 'pending';
+  // Statut inconnu : on ne marque rien, on ne livre rien, et le code renvoyé
+  // permet un diagnostic au lieu d'une attente silencieuse.
+  logDiag('status_unknown', 'verify_status');
+  return 'status_unknown';
 }
 
 // --- Normalisation défensive de /countries/ et /pricing/my-rates/ (structure exacte à confirmer en sandbox)
@@ -104,4 +149,4 @@ function normalizeMethods(countries, rates) {
   return { countries: cs, networks: out };
 }
 const shape = x => { const l = asList(x); return { type: Array.isArray(x) ? 'array' : typeof x, topKeys: x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).slice(0, 12) : [], count: l.length, itemKeys: l[0] && typeof l[0] === 'object' ? Object.keys(l[0]).slice(0, 20) : [] }; };
-module.exports = { env, keyMode, send, readRaw, readJson, bearer, num, sbFetch, rpc, userFromToken, isAdminToken, getOrder, saspay, fmtAmount, idemKey, webhookIsValid, verifyPayment, finalize, normalizeMethods, shape, asList };
+module.exports = { env, keyMode, send, readRaw, readJson, bearer, num, sbFetch, rpc, userFromToken, isAdminToken, getOrder, saspay, fmtAmount, idemKey, webhookIsValid, verifyPayment, finalize, normalizeMethods, shape, asList, logDiag, configStatus, verifyId, normalizeStatus };

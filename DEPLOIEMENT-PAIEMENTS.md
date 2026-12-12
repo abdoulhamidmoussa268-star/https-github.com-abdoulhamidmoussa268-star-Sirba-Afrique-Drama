@@ -8,14 +8,14 @@
 - Le checkout hébergé reste désactivé tant que `SASPAY_ENABLE_CHECKOUT=1` n'a pas été décidé après validation.
 
 ## 1. Variables Vercel — environnement Sandbox uniquement au départ
-Dans Vercel > projet `sirba5` > Settings > Environment Variables :
+Dans Vercel > projet `sirbadramaafrique` > Settings > Environment Variables :
 
 | Nom | Valeur | Secret |
 |---|---|---|
 | `SASPAY_ENV` | `sandbox` | non |
 | `SASPAY_API_KEY` | clé Sandbox `sk_test_…` | oui |
 | `SASPAY_WEBHOOK_SECRET` | secret du webhook Sandbox | oui |
-| `APP_URL` | `https://sirba5.vercel.app` | non |
+| `APP_URL` | `https://sirbadramaafrique.vercel.app` | non |
 | `SUPABASE_URL` | `https://aldxavtrokbfxwjpdtwx.supabase.co` | non |
 | `SUPABASE_ANON_KEY` | clé anon/publicable du projet V4 | non |
 | `SUPABASE_SERVICE_ROLE_KEY` | clé service_role du projet Supabase | OUI, serveur uniquement |
@@ -26,7 +26,7 @@ Ne jamais coller les clés secrètes dans le chat, dans le navigateur ou dans un
 
 ## 2. Webhook Sandbox
 Créer un webhook dans l'espace SasPay Sandbox :
-- URL : `https://sirba5.vercel.app/api/saspay-webhook`
+- URL : `https://sirbadramaafrique.vercel.app/api/saspay-webhook`
 - Événements : `transaction.success`, `transaction.failed`, `transaction.cancelled`
 - Enregistrer le secret affiché par SasPay dans `SASPAY_WEBHOOK_SECRET`.
 
@@ -50,5 +50,5 @@ La signature est vérifiée sur le corps HTTP brut avec HMAC-SHA256, timestamp d
 ## 5. Données et grand livre
 - La confirmation reste idempotente dans `confirm_payment`.
 - Le grand livre utilise le montant net retourné par SasPay, pas seulement le montant demandé.
-- Règle fixe : 50 % au créateur référent sur chaque paiement net attribué, 50 % à SIRBA. Un abonnement direct sans parrain créateur revient à 100 % à SIRBA. Aucun ancien solde n’est recalculé automatiquement.
-- Le tableau de bord des créateurs référents utilise la commission fixe de 50 %.
+- Règle fixe : 49 % au créateur référent sur chaque paiement net attribué, 51 % à SIRBA. Un abonnement direct sans parrain créateur revient à 100 % à SIRBA. Aucun ancien solde n’est recalculé automatiquement.
+- Le tableau de bord des créateurs référents utilise la commission fixe de 49 %.

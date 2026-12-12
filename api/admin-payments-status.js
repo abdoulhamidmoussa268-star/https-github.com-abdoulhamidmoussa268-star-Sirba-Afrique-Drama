@@ -3,14 +3,22 @@ const L = require('./_lib');
 module.exports = async (req, res) => {
   if (req.method !== 'GET') return L.send(res, 405, { error: 'method' });
   if (!await L.isAdminToken(L.bearer(req))) return L.send(res, 403, { error: 'admin_only' });
-  const e = L.env(), out = {
-    apiKeyConfigured: !!e.key, keyMode: !e.key ? null : L.keyMode(e.key), environment: e.mode, environmentMatchesKey: !!e.key && L.keyMode(e.key) === e.mode,
-    webhookSecretConfigured: !!e.whs, appUrl: e.app || null, webhookUrl: (e.app || '') + '/api/saspay-webhook', serviceKeyConfigured: !!e.srv, feeMode: e.fee, checkoutEnabled: e.checkout,
+  const cfg = L.configStatus();
+  const out = {
+    apiKeyConfigured: !!L.env().key, keyMode: cfg.keyMode, environment: cfg.environment, environmentMatchesKey: cfg.environmentMatchesKey,
+    webhookSecretConfigured: cfg.webhookSecretConfigured, appUrl: L.env().app || null, webhookUrl: cfg.webhookUrl, serviceKeyConfigured: cfg.serviceKeyConfigured, feeMode: cfg.feeMode, checkoutEnabled: cfg.checkoutEnabled,
+    // Noms des variables manquantes uniquement, jamais leurs valeurs.
+    missing: cfg.missing, appUrlConfigured: cfg.appUrlConfigured, supabaseUrlConfigured: cfg.supabaseUrlConfigured,
     connection: { state: 'non_configure' }
   };
-  if (e.key) {
+  if (L.env().key) {
     const [c, r] = await Promise.all([L.saspay('GET', '/countries/'), L.saspay('GET', '/pricing/my-rates/')]);
-    out.connection = r.ok ? { state: 'connecte', rates: L.shape(r.data), countries: c.ok ? L.shape(c.data) : null } : { state: r.status === 401 ? 'cle_invalide' : r.status === 403 ? 'acces_refuse' : r.status === 429 ? 'limite' : 'erreur', code: r.error && r.error.code };
+    // La connexion n'est « connectée » que si les deux appels réussissent :
+    // un seul appel réussi masquait un pays indisponible côté prestataire.
+    // Ce contrôle ne prouve pas la configuration du webhook chez SasPay :
+    // l'URL exacte doit être vérifiée manuellement dans le tableau de bord SasPay.
+    const failing = !r.ok ? r : (!c.ok ? c : null);
+    out.connection = !failing ? { state: 'connecte', rates: L.shape(r.data), countries: L.shape(c.data) } : { state: failing.status === 401 ? 'cle_invalide' : failing.status === 403 ? 'acces_refuse' : failing.status === 429 ? 'limite' : 'erreur', code: failing.error && failing.error.code, countriesOk: c.ok, ratesOk: r.ok };
   }
   L.send(res, 200, out);
 };

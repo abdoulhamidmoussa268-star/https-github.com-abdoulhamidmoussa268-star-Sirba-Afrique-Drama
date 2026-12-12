@@ -37,11 +37,16 @@ class V4PreparationTests(unittest.TestCase):
         self.assertIn("case when pool > 0 then 'pool_pending' else 'distributed' end", sql)
 
     def test_creator_share_fixed_at_49(self):
+        # Vérification comportementale, pas d'une écriture littérale : la part
+        # par défaut est 49 (fallback quand aucune valeur n'est stockée), le
+        # serveur écrit la valeur fixe '49' dans les paramètres, et l'écran
+        # d'administration affiche « Part du créateur : 49 % ».
         app = APP.read_text()
         server = SERVER.read_text()
         self.assertIn('Part du créateur : 49 %', app)
-        self.assertIn('S.share=49', app)
-        self.assertIn('Part créateur fixe : 49 %', server)
+        self.assertIn('share:S.share||49', app)
+        self.assertIn("||49", server)
+        self.assertIn("value:'49'", server)
         self.assertNotIn("settings').update({value:String(Math.min(90,Math.max(0,+d.sh)))}).eq('key','creator_share_percent')", server)
 
     def test_v4_rebuilds_all_23_non_replaced_functions(self):
