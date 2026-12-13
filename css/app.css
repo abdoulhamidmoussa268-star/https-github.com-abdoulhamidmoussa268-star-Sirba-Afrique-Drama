@@ -83,3 +83,48 @@ form[aria-busy="true"]{opacity:.92}form[aria-busy="true"] button:disabled{opacit
 /* V15 : confort desktop sans modifier la disposition mobile. */
 @media(min-width:801px){.ad{align-items:stretch}.ad aside{position:sticky;top:0;height:100vh;overflow-y:auto}.ad main{width:calc(100% - 230px);max-width:1600px;margin:0 auto;padding:24px clamp(20px,3vw,48px);overflow-x:auto}.ad main table{display:block;max-width:100%;overflow-x:auto;white-space:nowrap}.ad main .two{grid-template-columns:minmax(0,1.6fr) minmax(280px,1fr)}.ad main .box,.ad main form{max-width:none}.ad main input,.ad main select,.ad main textarea{max-width:100%}}
 @media(max-width:800px){.ad main{min-width:0;padding:14px}.ad main table{display:block;max-width:100%;overflow-x:auto;white-space:nowrap}.ad aside{max-width:100%}}
+
+/* ---- Dashboard administrateur analytics (sombre, violet/rose, mobile) ---- */
+.adx-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:12px 0}
+.adx-card{background:linear-gradient(145deg,#241447,#170d33);border:1px solid #3b2566;border-radius:14px;padding:14px}
+.adx-card span{display:block;color:#b7a6dd;font-size:12px;margin-bottom:6px}
+.adx-card strong{font-size:24px;color:#fff}
+.adx-panel{background:linear-gradient(160deg,#1d113d,#130a2a);border:1px solid #35205e;border-radius:16px;padding:16px;margin:14px 0;overflow:hidden}
+.adx-panel h3{margin:0;color:#fff;letter-spacing:.04em}
+.adx-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:10px}
+.adx-chart{width:100%;height:auto;display:block}
+.adx-grid{stroke:#35205e;stroke-width:1}
+.adx-axis{fill:#a99bc9;font-size:11px}
+.adx-line-views{fill:none;stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round}
+.adx-line-min{fill:none;stroke:#f472b6;stroke-width:1.6;stroke-dasharray:5 4;opacity:.85}
+.adx-dot{fill:#ec4899;stroke:#fff;stroke-width:1;pointer-events:none}
+.adx-hit{fill:transparent;cursor:pointer}
+.adx-legend{font-size:12px}
+.adx-sw{display:inline-block;width:14px;height:4px;border-radius:2px;vertical-align:middle;margin:0 4px}
+.adx-sw.v{background:linear-gradient(90deg,#a855f7,#ec4899)}
+.adx-sw.m{background:#f472b6}
+.adx-point,.adx-detail{background:#241447;border:1px solid #4c2d85;border-radius:12px;padding:12px;margin-top:12px;color:#efe9ff}
+.adx-custom{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.adx-custom input{background:#170d33;color:#fff;border:1px solid #4c2d85;border-radius:10px;padding:9px;max-width:100%}
+.adx-list{display:flex;flex-direction:column;gap:8px;margin:12px 0}
+.adx-row{display:flex;gap:12px;align-items:center;width:100%;text-align:left;background:#1a0f38;border:1px solid #35205e;border-radius:14px;padding:10px;color:#efe9ff;cursor:pointer;font:inherit}
+.adx-row:hover{border-color:#a855f7}
+.adx-row img{width:46px;height:64px;object-fit:cover;border-radius:8px;flex:0 0 auto}
+.adx-noposter{width:46px;height:64px;border-radius:8px;background:#35205e;display:flex;align-items:center;justify-content:center;font-size:10px;color:#d8c9ff;flex:0 0 auto}
+.adx-rank{font-size:20px;font-weight:800;color:#ec4899;min-width:30px;text-align:center}
+.adx-row-main{flex:1;min-width:0}
+.adx-row-main b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adx-row-main small{color:#b7a6dd;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adx-bar{display:block;height:6px;background:#35205e;border-radius:3px;margin-top:7px;overflow:hidden}
+.adx-bar i{display:block;height:100%;background:linear-gradient(90deg,#a855f7,#ec4899);border-radius:3px}
+.adx-row-stats{text-align:right;font-size:12px;color:#d8c9ff;flex:0 0 auto}
+.adx-recent{margin:8px 0;padding-left:18px;color:#d8c9ff}
+@media (max-width:640px){
+  .adx-cards{grid-template-columns:repeat(2,1fr)}
+  .adx-card strong{font-size:20px}
+  .adx-panel{padding:12px}
+  .adx-row{gap:9px;padding:9px}
+  .adx-row img,.adx-noposter{width:38px;height:54px}
+  .adx-row-stats{font-size:11px}
+  .adx-rank{min-width:22px;font-size:17px}
+}

@@ -66,6 +66,7 @@ return `<h1 class="m">Mes revenus</h1><div class="kp"><div class="box"><span cla
 /* ---- administration : paiements, revenus, configuration, conditions ---- */
 let LGSEL='cgu';
 const adminTab=tab=>{
+if(['d','t','u'].includes(tab)&&window.SirbaAdminAnalytics)return window.SirbaAdminAnalytics.render(tab);
 if(tab==='v'){const em=id=>((S.users.find(u=>u.id===id)||{}).phone)||'';return `<table>${(S.orders||[]).map(x=>{const pl=planOf(x.plan_id);return `<tr><td>${new Date(x.created_at).toLocaleDateString('fr-FR')}</td><td>${esc(em(x.user_id))}</td><td>${esc(pl?pname(pl):x.plan_id)}</td><td>${F(x.amount_xof)}</td><td><span class="chip${x.status==='paid'?' okc':''}">${payChip[x.status]||x.status}</span></td></tr>`}).join('')||'<tr><td class="mu">Aucun paiement.</td></tr>'}</table>`}
 if(tab==='rv'){const L=S.led||[],sum=k=>L.reduce((a,x)=>a+Number(x[k]),0),cr=S.cr.filter(c=>c.st==='ok');
 return `<div class="kp"><div class="box"><span class="mu">Revenus nets</span><div class="big">${F(sum('net_xof'))}</div></div><div class="box"><span class="mu">Part créateurs (${S.share} %)</span><div class="big">${F(sum('creator_pool_xof'))}</div></div><div class="box"><span class="mu">Part SIRBA</span><div class="big">${F(sum('platform_xof'))}</div></div></div>
