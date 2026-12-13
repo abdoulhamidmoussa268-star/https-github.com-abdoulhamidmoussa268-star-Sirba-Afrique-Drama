@@ -2,19 +2,29 @@
 -- MIGRATION PRÉPARÉE, NON EXÉCUTÉE. Ne pas appliquer en production sans
 -- l'autorisation explicite du propriétaire. Aucune donnée existante n'est
 -- modifiée ni supprimée : seules de nouvelles tables/fonctions sont créées.
+-- L'historique watch_events reste inchangé et compatible.
 --
--- Principe :
--- - watch_sessions : une ligne par session de lecture (clic/démarrage,
---   temps réellement regardé en union d'intervalles, qualification serveur).
--- - watch_heartbeats : journal idempotent (clé session:seq unique) ; un
---   heartbeat renvoyé après reconnexion est ignoré, jamais double-compté.
--- - Le serveur ne fait pas confiance au navigateur : durée bornée par la
---   durée connue de l'épisode (ou 4 h max), watched_s monotone croissant,
---   qualification recalculée côté serveur, accès Premium vérifié (can_watch
---   ou créateur propriétaire / administrateur pour les aperçus).
--- - L'historique antérieur (watch_events) n'est pas converti : les anciennes
---   statistiques restent ce qu'elles sont, le suivi fin commence après
---   activation de cette migration et du nouveau lecteur.
+-- Sécurité (audit du 13 décembre 2026, correction du commit c5a10e4c) :
+-- 1. Une session appartient à auth.uid() : tout heartbeat sur la session
+--    d'un autre utilisateur est refusé avant toute modification, y compris
+--    pour un administrateur ou un créateur (aucune exception).
+-- 2. L'episode_id doit correspondre à celui de la session existante.
+-- 3. Les minutes ne sont pas fabriquables depuis le navigateur : le temps
+--    regardé accepté est borné par le temps réel écoulé côté serveur
+--    depuis le début de session et depuis le dernier heartbeat (+ tolérance
+--    de 5 s), par la durée connue de l'épisode, et il est monotone.
+--    La durée envoyée par le client n'est jamais utilisée comme borne.
+-- 4. Idempotence et concurrence : verrou de ligne (FOR UPDATE) sur la
+--    session, clé d'idempotence unique session:seq vérifiée APRÈS le
+--    contrôle de propriété (un tiers ne peut pas polluer les clés d'une
+--    session), seq périmé (<= dernier seq) ignoré sans modification.
+-- 5. Qualification et complétion recalculées côté serveur ; la complétion
+--    exige d'avoir réellement regardé au moins 50 % de l'épisode, un saut
+--    à la fin ne suffit pas.
+-- 6. RLS : lecture des sessions pour l'administrateur (dashboard) ou le
+--    propriétaire ; un créateur ne voit pas les sessions des spectateurs.
+--    Aucune écriture directe depuis le navigateur : RPC SECURITY DEFINER
+--    seule, search_path figé, exécution réservée aux authentifiés.
 
 create table if not exists public.watch_sessions (
   session_id uuid primary key,
@@ -22,6 +32,7 @@ create table if not exists public.watch_sessions (
   episode_id uuid not null references public.episodes(id) on delete cascade,
   started_at timestamptz not null default now(),
   last_heartbeat_at timestamptz not null default now(),
+  last_seq integer not null default 0 check (last_seq >= 0),
   position_s integer not null default 0 check (position_s >= 0),
   watched_s integer not null default 0 check (watched_s >= 0),
   max_position_s integer not null default 0 check (max_position_s >= 0),
@@ -47,8 +58,6 @@ create table if not exists public.watch_heartbeats (
 alter table public.watch_sessions enable row level security;
 alter table public.watch_heartbeats enable row level security;
 
--- Lecture : administrateur (dashboard) ou propriétaire de la session.
--- Aucune écriture directe depuis le navigateur : RPC security definer seule.
 drop policy if exists ws_sel on public.watch_sessions;
 create policy ws_sel on public.watch_sessions
   for select to authenticated
@@ -79,13 +88,18 @@ set search_path = pg_catalog, public, pg_temp
 as $function$
 declare
   ep record;
+  sess record;
   cap integer;
+  allowed integer;
   watched integer;
   maxpos integer;
   is_qualified boolean;
   is_completed boolean;
   inserted boolean;
 begin
+  if auth.uid() is null then
+    raise exception 'authentification requise';
+  end if;
   if p_session_id is null or p_episode_id is null or coalesce(p_seq, 0) <= 0 then
     raise exception 'heartbeat invalide';
   end if;
@@ -99,30 +113,43 @@ begin
     raise exception 'épisode introuvable';
   end if;
 
-  -- Autorisation : même règle que la lecture (gratuit/Premium), plus
-  -- l'aperçu du créateur propriétaire et de l'administrateur.
+  -- Autorisation de lecture : même règle que le lecteur (gratuit/Premium),
+  -- plus l'aperçu du créateur propriétaire et de l'administrateur.
   if not (public.can_watch(p_episode_id)
           or ep.creator_id = auth.uid()
           or public.is_admin()) then
     raise exception 'lecture non autorisée';
   end if;
 
-  -- Bornes serveur : jamais plus que la durée connue (sinon 4 h maximum).
-  cap := coalesce(nullif(ep.duration_s, 0), nullif(p_duration_s, 0), 14400);
-  cap := least(cap, 14400);
-  watched := least(greatest(coalesce(p_watched_s, 0), 0), cap);
-
-  insert into public.watch_sessions as ws (
-    session_id, user_id, episode_id, position_s, watched_s, max_position_s,
-    duration_s, qualified, completed, finished)
-  values (
-    p_session_id, auth.uid(), p_episode_id,
-    least(greatest(coalesce(p_position_s, 0), 0), cap),
-    watched,
-    least(greatest(coalesce(p_max_position_s, 0), 0), cap),
-    nullif(ep.duration_s, 0),
-    false, false, coalesce(p_final, false))
+  -- Création de la session au premier heartbeat, propriétaire = auth.uid().
+  insert into public.watch_sessions (session_id, user_id, episode_id, duration_s)
+  values (p_session_id, auth.uid(), p_episode_id, nullif(ep.duration_s, 0))
   on conflict (session_id) do nothing;
+
+  -- Verrou de ligne : les heartbeats simultanés d'une même session sont
+  -- sérialisés, aucun double comptage concurrent n'est possible.
+  select * into sess
+    from public.watch_sessions
+   where session_id = p_session_id
+   for update;
+  if not found then
+    raise exception 'session introuvable';
+  end if;
+
+  -- Propriété et cohérence vérifiées AVANT toute modification et avant
+  -- l'enregistrement de la clé d'idempotence. Aucune exception admin/créateur.
+  if sess.user_id is distinct from auth.uid() then
+    raise exception 'session appartenant à un autre utilisateur';
+  end if;
+  if sess.episode_id is distinct from p_episode_id then
+    raise exception 'épisode incohérent avec la session';
+  end if;
+
+  -- Heartbeat périmé (réordonné par le réseau) : ignoré sans modification.
+  if p_seq <= sess.last_seq then
+    return jsonb_build_object('ok', true, 'duplicate', true, 'stale', true,
+                              'watched_s', sess.watched_s);
+  end if;
 
   -- Idempotence : un seq déjà reçu ne modifie rien.
   insert into public.watch_heartbeats (idempotency_key, session_id, seq)
@@ -130,32 +157,51 @@ begin
   on conflict (idempotency_key) do nothing
   returning true into inserted;
   if inserted is null then
-    return jsonb_build_object('ok', true, 'duplicate', true);
+    return jsonb_build_object('ok', true, 'duplicate', true,
+                              'watched_s', sess.watched_s);
   end if;
 
-  -- watched_s monotone : un heartbeat en retard ne fait jamais reculer
-  -- le temps regardé ; qualification recalculée côté serveur.
-  update public.watch_sessions ws
-     set last_heartbeat_at = now(),
-         position_s = least(greatest(coalesce(p_position_s, 0), 0), cap),
-         watched_s = greatest(ws.watched_s, watched),
-         max_position_s = greatest(ws.max_position_s,
-                                   least(greatest(coalesce(p_max_position_s, 0), 0), cap)),
-         duration_s = coalesce(ws.duration_s, nullif(ep.duration_s, 0)),
-         finished = ws.finished or coalesce(p_final, false)
-   where ws.session_id = p_session_id
-     and ws.episode_id = p_episode_id
-  returning ws.watched_s, ws.max_position_s into watched, maxpos;
+  -- Bornes serveur anti-fabrication :
+  -- - jamais plus que la durée connue de l'épisode (sinon 4 h maximum) ;
+  -- - jamais plus que le temps réel écoulé depuis le début de la session
+  --   et depuis le dernier heartbeat, + 5 s de tolérance réseau/horloge ;
+  -- - jamais de recul (monotone).
+  -- p_duration_s (client) est ignoré pour toutes les bornes.
+  cap := least(coalesce(nullif(ep.duration_s, 0), 14400), 14400);
+  allowed := sess.watched_s
+             + ceil(extract(epoch from (now() - sess.last_heartbeat_at)))::integer
+             + 5;
+  if sess.last_seq = 0 then
+    allowed := greatest(allowed, 20);
+  end if;
+  allowed := least(allowed,
+                   greatest(ceil(extract(epoch from (now() - sess.started_at)))::integer + 10,
+                            case when sess.last_seq = 0 then 20 else 0 end),
+                   cap);
+  watched := least(greatest(coalesce(p_watched_s, 0), sess.watched_s), allowed);
+  watched := greatest(watched, sess.watched_s);
+  maxpos := least(greatest(coalesce(p_max_position_s, 0), sess.max_position_s), cap);
 
   is_qualified := watched >= 30
                   or (ep.duration_s is not null and ep.duration_s > 0
                       and watched >= ep.duration_s / 2);
   is_completed := ep.duration_s is not null and ep.duration_s > 0
-                  and maxpos >= ep.duration_s * 0.95;
+                  and maxpos >= ep.duration_s * 0.95
+                  and watched >= ep.duration_s / 2;
 
   update public.watch_sessions
-     set qualified = is_qualified, completed = is_completed
-   where session_id = p_session_id;
+     set last_heartbeat_at = now(),
+         last_seq = p_seq,
+         position_s = least(greatest(coalesce(p_position_s, 0), 0), cap),
+         watched_s = watched,
+         max_position_s = maxpos,
+         duration_s = coalesce(duration_s, nullif(ep.duration_s, 0)),
+         qualified = is_qualified,
+         completed = is_completed,
+         finished = finished or coalesce(p_final, false)
+   where session_id = p_session_id
+     and user_id = auth.uid()
+     and episode_id = p_episode_id;
 
   return jsonb_build_object('ok', true, 'duplicate', false,
                             'watched_s', watched,
