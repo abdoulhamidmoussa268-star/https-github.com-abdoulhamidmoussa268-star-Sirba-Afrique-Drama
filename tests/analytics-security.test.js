@@ -171,20 +171,35 @@ test('sécurité analytics : propriété, épisode, fabrication, idempotence, RL
   const normal = '34343434-3434-3434-3434-343434343434';
   let rn = await beat(db, normal, EP_FREE, 1, 15, 15);
   assert.equal(rn.watched_s, 15);
-  await db.query("update public.watch_sessions set started_at = started_at - interval '15 seconds' where session_id = $1", [normal]);
+  await db.query("update public.watch_sessions set started_at = started_at - interval '15 seconds', last_heartbeat_at = last_heartbeat_at - interval '15 seconds' where session_id = $1", [normal]);
   rn = await beat(db, normal, EP_FREE, 2, 30, 30);
   assert.equal(rn.watched_s, 30); assert.equal(rn.qualified, true);
-  await db.query("update public.watch_sessions set started_at = started_at - interval '15 seconds' where session_id = $1", [normal]);
+  await db.query("update public.watch_sessions set started_at = started_at - interval '15 seconds', last_heartbeat_at = last_heartbeat_at - interval '15 seconds' where session_id = $1", [normal]);
   rn = await beat(db, normal, EP_FREE, 3, 45, 45);
   assert.equal(rn.watched_s, 45);
   /* Pause longue puis reconnexion : watched inchangé accepté, et une
      tentative de rattrapage fabriqué reste bornée par le temps écoulé. */
-  await db.query("update public.watch_sessions set started_at = started_at - interval '10 minutes' where session_id = $1", [normal]);
+  await db.query("update public.watch_sessions set started_at = started_at - interval '10 minutes', last_heartbeat_at = last_heartbeat_at - interval '10 minutes' where session_id = $1", [normal]);
   rn = await beat(db, normal, EP_FREE, 4, 45, 45);
   assert.equal(rn.watched_s, 45);
   rn = await beat(db, normal, EP_FREE, 5, 3600, 600);
-  assert.ok(rn.watched_s <= 45 + 600 + 20, 'rattrapage borné par le temps écoulé, reçu ' + rn.watched_s);
-  assert.ok(rn.watched_s <= 600, 'jamais plus que la durée de l’épisode');
+  assert.equal(rn.watched_s, 45, 'pause de 10 minutes : aucun crédit, reçu ' + rn.watched_s);
+  assert.equal(rn.completed, false);
+
+  /* Reconnexion après longue interruption : aucun rattrapage fictif,
+     le crédit reprend seulement aux heartbeats normaux suivants, et les
+     seuils de qualification/complétion ne sont pas contournables. */
+  const recon = '56565656-5656-5656-5656-565656565656';
+  let rr = await beat(db, recon, EP_FREE, 1, 15, 15);
+  assert.equal(rr.watched_s, 15); assert.equal(rr.qualified, false);
+  await db.query("update public.watch_sessions set started_at = started_at - interval '1 hour', last_heartbeat_at = last_heartbeat_at - interval '1 hour' where session_id = $1", [recon]);
+  rr = await beat(db, recon, EP_FREE, 2, 3600, 600);
+  assert.equal(rr.watched_s, 15, 'reconnexion : aucun rattrapage, reçu ' + rr.watched_s);
+  assert.equal(rr.qualified, false); assert.equal(rr.completed, false);
+  await db.query("update public.watch_sessions set last_heartbeat_at = last_heartbeat_at - interval '15 seconds' where session_id = $1", [recon]);
+  rr = await beat(db, recon, EP_FREE, 3, 30, 30);
+  assert.equal(rr.watched_s, 30, 'crédit repris après reconnexion, reçu ' + rr.watched_s);
+  assert.equal(rr.qualified, true);
 
   /* Historique watch_events inchangé et compatible. */
   await db.query('insert into public.watch_events (user_id, episode_id, seconds) values ($1,$2,120)', [U.owner, EP_FREE]);

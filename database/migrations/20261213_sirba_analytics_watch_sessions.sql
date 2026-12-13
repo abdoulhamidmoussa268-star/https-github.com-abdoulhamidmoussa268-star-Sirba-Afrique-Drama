@@ -9,12 +9,12 @@
 --    d'un autre utilisateur est refusé avant toute modification, y compris
 --    pour un administrateur ou un créateur (aucune exception).
 -- 2. L'episode_id doit correspondre à celui de la session existante.
--- 3. Les minutes ne sont pas fabriquables depuis le navigateur : le temps
---    regardé accepté est borné, de façon cumulée, par le temps réel écoulé
---    côté serveur depuis started_at, plus une tolérance initiale unique de
---    20 s appliquée une seule fois (jamais par heartbeat : des envois
---    rapprochés ne cumulent aucune tolérance), par la durée connue de
---    l'épisode, et il est monotone.
+-- 3. Les minutes ne sont pas fabriquables depuis le navigateur : seul le
+--    temps de lecture observé intervalle par intervalle est crédité
+--    (premier heartbeat 20 s max, ensuite temps réel depuis le heartbeat
+--    précédent plafonné à 20 s, trou de plus de 45 s = aucun crédit, donc
+--    une pause ou une reconnexion ne devient jamais du temps regardé),
+--    borné aussi par la durée connue de l'épisode, et monotone.
 --    La durée envoyée par le client n'est jamais utilisée comme borne.
 -- 4. Idempotence et concurrence : verrou de ligne (FOR UPDATE) sur la
 --    session, clé d'idempotence unique session:seq vérifiée APRÈS le
@@ -93,6 +93,8 @@ declare
   sess record;
   cap integer;
   allowed integer;
+  gap_s integer;
+  credit_s integer;
   watched integer;
   maxpos integer;
   is_qualified boolean;
@@ -163,18 +165,33 @@ begin
                               'watched_s', sess.watched_s);
   end if;
 
-  -- Bornes serveur anti-fabrication, cumulées depuis started_at :
-  -- - jamais plus que la durée connue de l'épisode (sinon 4 h maximum) ;
-  -- - jamais plus que le temps réel écoulé depuis le début de la session,
-  --   plus UNE tolérance initiale unique de 20 s (premier heartbeat après
-  --   15 s de lecture, horloges, réseau lent). Aucune tolérance n'est
-  --   ajoutée par heartbeat : des envois rapprochés ne cumulent rien.
-  -- - jamais de recul (monotone).
-  -- Pauses et reconnexions : le temps écoulé continue de courir côté
-  -- serveur, le rattrapage reste borné par cette même limite cumulée.
+  -- Temps crédité = temps de lecture réellement observé par le serveur,
+  -- intervalle par intervalle, jamais le simple temps écoulé :
+  -- - premier heartbeat : au plus 20 s (il arrive après ~15 s de lecture) ;
+  -- - heartbeat suivant dans les 45 s (rythme normal 15 s, retard réseau
+  --   toléré) : au plus le temps réel depuis le heartbeat précédent,
+  --   plafonné à 20 s par intervalle ;
+  -- - trou de plus de 45 s (pause longue, reconnexion, heartbeat très
+  --   retardé) : AUCUN crédit pour ce trou, la pause n'est jamais convertie
+  --   en temps regardé et aucun rattrapage fictif n'est possible ; le
+  --   crédit reprend normalement aux heartbeats suivants ;
+  -- - envois rapprochés : temps réel quasi nul, donc crédit quasi nul,
+  --   aucune tolérance ne s'accumule ;
+  -- - borne cumulée de contrôle : jamais plus que le temps écoulé depuis
+  --   started_at + 20 s une seule fois, jamais plus que la durée réelle
+  --   de l'épisode (sinon 4 h maximum), jamais de recul (monotone).
   -- p_duration_s (client) est ignoré pour toutes les bornes.
   cap := least(coalesce(nullif(ep.duration_s, 0), 14400), 14400);
+  gap_s := floor(extract(epoch from (now() - sess.last_heartbeat_at)))::integer;
+  if sess.last_seq = 0 then
+    credit_s := 20;
+  elsif gap_s > 45 then
+    credit_s := 0;
+  else
+    credit_s := least(greatest(gap_s, 0), 20);
+  end if;
   allowed := least(
+    sess.watched_s + credit_s,
     ceil(extract(epoch from (now() - sess.started_at)))::integer + 20,
     cap);
   watched := least(greatest(coalesce(p_watched_s, 0), sess.watched_s), allowed);
