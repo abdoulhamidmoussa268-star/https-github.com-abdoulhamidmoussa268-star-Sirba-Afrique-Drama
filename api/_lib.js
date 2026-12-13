@@ -31,19 +31,20 @@ const configStatus = () => {
 const send = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store'); res.end(JSON.stringify(obj)); };
 const readRaw = async req => {
   // Corps brut exact, indispensable pour la signature HMAC du webhook :
-  // on lit uniquement le flux reçu, sans jamais accéder à req.body.
-  // Un corps déjà analysé par la plateforme puis re-sérialisé
-  // ne restitue pas forcément les octets signés par SasPay et
-  // casserait la vérification. Si le flux n'est pas lisible
-  // et qu'aucun corps brut (chaîne ou Buffer) n'est fourni, on renvoie ''
-  // plutôt qu'une re-sérialisation : la signature échouera proprement.
-  if (req && typeof req[Symbol.asyncIterator] === 'function') {
-    const chunks = []; for await (const c of req) chunks.push(Buffer.from(c));
-    return Buffer.concat(chunks).toString('utf8');
+  // on lit uniquement le flux brut de la requête Node, et on n'accède
+  // absolument jamais à la propriété body de la requête, ni pour un
+  // objet, ni pour une chaîne, ni pour un Buffer. Un corps déjà analysé
+  // par la plateforme puis re-sérialisé ne restitue pas forcément les
+  // octets signés par SasPay et casserait la vérification.
+  // Si le flux brut n'est pas disponible, on lève une erreur explicite
+  // plutôt que de retomber sur un corps analysé.
+  if (!req || typeof req[Symbol.asyncIterator] !== 'function') {
+    const err = new Error('Flux brut de la requête indisponible');
+    err.code = 'raw_stream_unavailable';
+    throw err;
   }
-  if (Buffer.isBuffer(req && req.body)) return req.body.toString('utf8');
-  if (typeof (req && req.body) === 'string') return req.body;
-  return '';
+  const chunks = []; for await (const c of req) chunks.push(Buffer.from(c));
+  return Buffer.concat(chunks).toString('utf8');
 };
 // Lecture JSON des autres endpoints (jamais pour la signature du webhook) :
 // le corps déjà analysé par la plateforme y est acceptable.

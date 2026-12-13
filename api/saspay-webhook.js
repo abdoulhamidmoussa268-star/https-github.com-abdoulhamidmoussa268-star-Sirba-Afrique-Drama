@@ -2,18 +2,28 @@
 const L = require('./_lib');
 // Demande à Vercel de ne pas analyser le corps avant ce handler : la
 // signature HMAC SasPay se calcule sur le corps brut exact reçu, et
-// readRaw lit uniquement le flux, sans jamais accéder à req.body.
+// readRaw lit uniquement le flux Node, sans jamais accéder à la
+// propriété body de la requête.
 // vercel.json ne contient aucun réglage de body parser (seulement des
 // en-têtes et maxDuration) : ce réglage est donc porté ici, au plus près
-// de la fonction concernée. Son efficacité réelle sur Vercel reste à
-// prouver par un test signé (webhook.test puis transaction réelle) sur
-// un déploiement Preview ; tant que ce test n'a pas eu lieu, le
-// fonctionnement de la signature sur Vercel n'est pas déclaré validé.
+// de la fonction concernée. Vérification documentaire du 13 décembre
+// 2026 : ce réglage est le motif documenté pour les routes API Next.js
+// et l'exemple historique @vercel/node de l'article de support Vercel,
+// mais sa reconnaissance pour une fonction CommonJS simple dans api/
+// n'est pas prouvée par la documentation actuelle, qui recommande
+// plutôt la signature Web standard (Request + text()) pour le corps
+// brut et précise que l'aide body n'est calculée qu'à l'accès.
+// Tant qu'un test signé (webhook.test puis transaction réelle) sur un
+// déploiement Preview n'a pas eu lieu, le fonctionnement de la
+// signature sur Vercel n'est donc pas déclaré validé.
 module.exports = async (req, res) => {
   if (req.method === 'GET') return L.send(res, 200, { ok: true, endpoint: 'saspay-webhook' });
   if (req.method === 'HEAD') { res.statusCode = 200; res.setHeader('Cache-Control', 'no-store'); return res.end(); }
   if (req.method !== 'POST') return L.send(res, 405, { error: 'method' });
-  const e = L.env(), raw = await L.readRaw(req);
+  const e = L.env();
+  let raw;
+  try { raw = await L.readRaw(req); }
+  catch (x) { L.logDiag('webhook_raw_stream_unavailable', 'saspay-webhook'); return L.send(res, 500, { error: 'raw_stream_unavailable' }); }
   // Corps vide sur un POST : le flux a peut-être été consommé avant ce
   // handler. On répond 500 pour que SasPay retente la livraison, au lieu
   // d'acquitter silencieusement un événement jamais vérifié.

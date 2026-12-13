@@ -349,12 +349,51 @@ test('webhook : corps modifié après signature = 401, rien n’est activé', as
   assert.equal(r.code, 401); assert.equal(o.status, 'pending'); assert.equal(db.subs.length, subsBefore);
 });
 
-test('corps brut : readRaw lit le flux exact, jamais JSON.stringify(req.body)', async () => {
+test('corps brut : readRaw lit le flux exact sans jamais accéder à req.body', async () => {
   const flux = '{"event": "transaction.success",  "data": {"id": "pay_x"}}';
-  const req = { body: { event: 'transaction.success', data: { id: 'pay_x' } }, async *[Symbol.asyncIterator]() { yield Buffer.from(flux); } };
+  let accesBody = 0;
+  const req = { async *[Symbol.asyncIterator]() { yield Buffer.from(flux); } };
+  Object.defineProperty(req, 'body', { get() { accesBody++; throw new Error('req.body ne doit jamais être lu'); } });
   assert.equal(await L.readRaw(req), flux);
-  assert.notEqual(await L.readRaw({ body: { event: 'transaction.success' } }), JSON.stringify({ event: 'transaction.success' }));
-  assert.equal(await L.readRaw({ body: { event: 'transaction.success' } }), '');
+  assert.equal(accesBody, 0);
+});
+
+test('corps brut : sans flux, readRaw lève une erreur et ne retombe jamais sur req.body (chaîne, Buffer ou objet)', async () => {
+  for (const valeur of ['{"event":"transaction.success"}', Buffer.from('{"event":"transaction.success"}'), { event: 'transaction.success' }]) {
+    let accesBody = 0;
+    const req = {};
+    Object.defineProperty(req, 'body', { get() { accesBody++; return valeur; } });
+    await assert.rejects(() => L.readRaw(req), err => err.code === 'raw_stream_unavailable');
+    assert.equal(accesBody, 0);
+  }
+  await assert.rejects(() => L.readRaw(null), err => err.code === 'raw_stream_unavailable');
+});
+
+test('webhook : le handler ne touche jamais à req.body, même avec un getter qui lève', async () => {
+  const o = mkSessionOrder('sess_hook_sans_body');
+  sas.verify = goodVerify;
+  const raw = JSON.stringify({ event: 'transaction.success', data: { id: 'pay_sans_body', metadata: { order_ref: o.reference } } });
+  let accesBody = 0;
+  const req = { method: 'POST', headers: sign(raw), url: '/api/saspay-webhook', query: {}, async *[Symbol.asyncIterator]() { yield Buffer.from(raw); } };
+  Object.defineProperty(req, 'body', { get() { accesBody++; throw new Error('req.body ne doit jamais être lu'); } });
+  const res = { code: 0, out: null, setHeader() {}, set statusCode(v) { this.code = v; }, get statusCode() { return this.code; }, end(s) { this.out = s ? JSON.parse(s) : null; } };
+  await hook(req, res);
+  assert.equal(accesBody, 0);
+  assert.equal(res.code, 200); assert.equal(res.out.result, 'activated');
+});
+
+test('webhook : flux brut indisponible = 500 diagnostic, aucune activation', async () => {
+  const o = mkSessionOrder('sess_hook_sans_flux');
+  const raw = JSON.stringify({ event: 'transaction.success', data: { id: 'pay_sans_flux', metadata: { order_ref: o.reference } } });
+  let accesBody = 0;
+  const req = { method: 'POST', headers: sign(raw), url: '/api/saspay-webhook', query: {} };
+  Object.defineProperty(req, 'body', { get() { accesBody++; return raw; } });
+  const res = { code: 0, out: null, setHeader() {}, set statusCode(v) { this.code = v; }, get statusCode() { return this.code; }, end(s) { this.out = s ? JSON.parse(s) : null; } };
+  const subsBefore = db.subs.length;
+  await hook(req, res);
+  assert.equal(accesBody, 0);
+  assert.equal(res.code, 500); assert.equal(res.out.error, 'raw_stream_unavailable');
+  assert.equal(o.status, 'pending'); assert.equal(db.subs.length, subsBefore);
 });
 
 test('webhook : data.reference seule ne sert jamais d’identifiant de transaction', async () => {
@@ -378,4 +417,8 @@ test('webhook répété : la même notification SUCCESS livrée deux fois n’ac
   assert.equal(r2.out.result, 'already_paid');
   assert.equal(db.subs.length, subsBefore + 1);
   assert.equal(o.provider_payment_id, 'cs:sess_hook_replay');
+});
+
+test('webhook : la configuration bodyParser false est exportée par la fonction', () => {
+  assert.deepEqual(hook.config, { api: { bodyParser: false } });
 });
