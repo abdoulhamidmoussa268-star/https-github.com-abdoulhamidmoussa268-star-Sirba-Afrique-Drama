@@ -10,9 +10,11 @@
 --    pour un administrateur ou un créateur (aucune exception).
 -- 2. L'episode_id doit correspondre à celui de la session existante.
 -- 3. Les minutes ne sont pas fabriquables depuis le navigateur : le temps
---    regardé accepté est borné par le temps réel écoulé côté serveur
---    depuis le début de session et depuis le dernier heartbeat (+ tolérance
---    de 5 s), par la durée connue de l'épisode, et il est monotone.
+--    regardé accepté est borné, de façon cumulée, par le temps réel écoulé
+--    côté serveur depuis started_at, plus une tolérance initiale unique de
+--    20 s appliquée une seule fois (jamais par heartbeat : des envois
+--    rapprochés ne cumulent aucune tolérance), par la durée connue de
+--    l'épisode, et il est monotone.
 --    La durée envoyée par le client n'est jamais utilisée comme borne.
 -- 4. Idempotence et concurrence : verrou de ligne (FOR UPDATE) sur la
 --    session, clé d'idempotence unique session:seq vérifiée APRÈS le
@@ -161,23 +163,20 @@ begin
                               'watched_s', sess.watched_s);
   end if;
 
-  -- Bornes serveur anti-fabrication :
+  -- Bornes serveur anti-fabrication, cumulées depuis started_at :
   -- - jamais plus que la durée connue de l'épisode (sinon 4 h maximum) ;
-  -- - jamais plus que le temps réel écoulé depuis le début de la session
-  --   et depuis le dernier heartbeat, + 5 s de tolérance réseau/horloge ;
+  -- - jamais plus que le temps réel écoulé depuis le début de la session,
+  --   plus UNE tolérance initiale unique de 20 s (premier heartbeat après
+  --   15 s de lecture, horloges, réseau lent). Aucune tolérance n'est
+  --   ajoutée par heartbeat : des envois rapprochés ne cumulent rien.
   -- - jamais de recul (monotone).
+  -- Pauses et reconnexions : le temps écoulé continue de courir côté
+  -- serveur, le rattrapage reste borné par cette même limite cumulée.
   -- p_duration_s (client) est ignoré pour toutes les bornes.
   cap := least(coalesce(nullif(ep.duration_s, 0), 14400), 14400);
-  allowed := sess.watched_s
-             + ceil(extract(epoch from (now() - sess.last_heartbeat_at)))::integer
-             + 5;
-  if sess.last_seq = 0 then
-    allowed := greatest(allowed, 20);
-  end if;
-  allowed := least(allowed,
-                   greatest(ceil(extract(epoch from (now() - sess.started_at)))::integer + 10,
-                            case when sess.last_seq = 0 then 20 else 0 end),
-                   cap);
+  allowed := least(
+    ceil(extract(epoch from (now() - sess.started_at)))::integer + 20,
+    cap);
   watched := least(greatest(coalesce(p_watched_s, 0), sess.watched_s), allowed);
   watched := greatest(watched, sess.watched_s);
   maxpos := least(greatest(coalesce(p_max_position_s, 0), sess.max_position_s), cap);

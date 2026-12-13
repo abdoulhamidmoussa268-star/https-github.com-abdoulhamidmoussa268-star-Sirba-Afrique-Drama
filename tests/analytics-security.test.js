@@ -151,6 +151,41 @@ test('sécurité analytics : propriété, épisode, fabrication, idempotence, RL
   await assert.rejects(() => beat(db, SESSION, EP_FREE, 7, 30, 30), /permission denied/);
   await db.exec('reset role');
 
+  /* Tolérance non cumulable : 20 heartbeats rapprochés avec watched_s
+     artificiellement augmenté ne dépassent jamais le temps réel écoulé
+     depuis started_at + la tolérance initiale unique de 20 s. */
+  await asUser(db, U.owner);
+  const rapid = '12121212-1212-1212-1212-121212121212';
+  let lastRapid = null;
+  for (let seq = 1; seq <= 20; seq++) {
+    lastRapid = await beat(db, rapid, EP_FREE, seq, seq * 30, 600);
+  }
+  assert.ok(lastRapid.watched_s <= 21,
+    '20 heartbeats rapprochés bornés à ~20 s, reçu ' + lastRapid.watched_s);
+  assert.equal(lastRapid.qualified, false);
+  assert.equal(lastRapid.completed, false);
+
+  /* Heartbeats normaux toutes les 15 s : le temps serveur est avancé
+     entre chaque envoi (started_at reculé), watched suit normalement,
+     y compris après une longue pause/reconnexion sans dépasser la borne. */
+  const normal = '34343434-3434-3434-3434-343434343434';
+  let rn = await beat(db, normal, EP_FREE, 1, 15, 15);
+  assert.equal(rn.watched_s, 15);
+  await db.query("update public.watch_sessions set started_at = started_at - interval '15 seconds' where session_id = $1", [normal]);
+  rn = await beat(db, normal, EP_FREE, 2, 30, 30);
+  assert.equal(rn.watched_s, 30); assert.equal(rn.qualified, true);
+  await db.query("update public.watch_sessions set started_at = started_at - interval '15 seconds' where session_id = $1", [normal]);
+  rn = await beat(db, normal, EP_FREE, 3, 45, 45);
+  assert.equal(rn.watched_s, 45);
+  /* Pause longue puis reconnexion : watched inchangé accepté, et une
+     tentative de rattrapage fabriqué reste bornée par le temps écoulé. */
+  await db.query("update public.watch_sessions set started_at = started_at - interval '10 minutes' where session_id = $1", [normal]);
+  rn = await beat(db, normal, EP_FREE, 4, 45, 45);
+  assert.equal(rn.watched_s, 45);
+  rn = await beat(db, normal, EP_FREE, 5, 3600, 600);
+  assert.ok(rn.watched_s <= 45 + 600 + 20, 'rattrapage borné par le temps écoulé, reçu ' + rn.watched_s);
+  assert.ok(rn.watched_s <= 600, 'jamais plus que la durée de l’épisode');
+
   /* Historique watch_events inchangé et compatible. */
   await db.query('insert into public.watch_events (user_id, episode_id, seconds) values ($1,$2,120)', [U.owner, EP_FREE]);
   const legacy = await db.query('select seconds from public.watch_events');
