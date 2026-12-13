@@ -30,15 +30,28 @@ const configStatus = () => {
 };
 const send = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store'); res.end(JSON.stringify(obj)); };
 const readRaw = async req => {
-  if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
-  if (typeof req.body === 'string') return req.body;
-  // Corps déjà analysé par la plateforme : la re-sérialisation ne restitue pas
-  // forcément l'octet exact signé par SasPay ; la signature échouera alors
-  // (comportement sûr), et la vérification de secours de pay-status reste possible.
-  if (req.body && typeof req.body === 'object') return JSON.stringify(req.body);
-  const chunks = []; for await (const c of req) chunks.push(Buffer.from(c)); return Buffer.concat(chunks).toString('utf8');
+  // Corps brut exact, indispensable pour la signature HMAC du webhook :
+  // on lit uniquement le flux reçu, sans jamais accéder à req.body.
+  // Un corps déjà analysé par la plateforme puis re-sérialisé
+  // ne restitue pas forcément les octets signés par SasPay et
+  // casserait la vérification. Si le flux n'est pas lisible
+  // et qu'aucun corps brut (chaîne ou Buffer) n'est fourni, on renvoie ''
+  // plutôt qu'une re-sérialisation : la signature échouera proprement.
+  if (req && typeof req[Symbol.asyncIterator] === 'function') {
+    const chunks = []; for await (const c of req) chunks.push(Buffer.from(c));
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  if (Buffer.isBuffer(req && req.body)) return req.body.toString('utf8');
+  if (typeof (req && req.body) === 'string') return req.body;
+  return '';
 };
-const readJson = async req => { if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return req.body; try { return JSON.parse(await readRaw(req) || '{}'); } catch (e) { return null; } };
+// Lecture JSON des autres endpoints (jamais pour la signature du webhook) :
+// le corps déjà analysé par la plateforme y est acceptable.
+const readJson = async req => {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return req.body;
+  if (typeof req.body === 'string' || Buffer.isBuffer(req.body)) { try { return JSON.parse(String(req.body) || '{}'); } catch (e) { return null; } }
+  try { return JSON.parse(await readRaw(req) || '{}'); } catch (e) { return null; }
+};
 const bearer = req => { const h = req.headers.authorization || ''; return /^Bearer\s+\S+$/i.test(h) ? h.split(/\s+/)[1] : null; };
 const num = v => { if (v === undefined || v === null || v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : null; };
 
@@ -82,9 +95,15 @@ function webhookIsValid(raw, signature, timestamp, secret, nowSec = Math.floor(D
 }
 
 // Identifiant stocké pour un paiement hébergé : « cs:<id de session> ».
-// L'API de vérification SasPay est interrogée avec l'identifiant sans préfixe ;
-// l'identifiant stocké, lui, est conservé tel quel pour la RPC confirm_payment,
-// qui exige l'égalité avec provider_payment_id (contrat base de données inchangé).
+// D'après la documentation officielle SasPay, /payments/{id}/verify/ attend
+// un identifiant de transaction, pas un identifiant de session. Pour un
+// paiement hébergé, on interroge donc d'abord le statut de la session
+// (GET /checkout-sessions/{session_id}/status/), puis, seulement si la
+// session est PAID et la transaction SUCCESS, on vérifie la transaction
+// (GET /payments/{transaction_id}/verify/) pour les montants et la devise.
+// L'identifiant stocké « cs: » est conservé tel quel pour la RPC
+// confirm_payment, qui exige l'égalité avec provider_payment_id
+// (contrat base de données inchangé). Aucune activation sans SUCCESS.
 const verifyId = pid => String(pid || '').startsWith('cs:') ? String(pid).slice(3) : String(pid || '');
 const normalizeStatus = s => {
   const v = String(s || '').toUpperCase().trim();
@@ -96,13 +115,15 @@ const normalizeStatus = s => {
 };
 
 // --- Vérification d'un paiement + livraison (une seule fois, garantie par la base)
-async function verifyPayment(pid) {
-  const id = verifyId(pid);
+// Vérifie une transaction SasPay par son identifiant de transaction :
+// GET /payments/{transaction_id}/verify/ (statut, montants, devise).
+async function verifyTransaction(id) {
   if (!id) return { error: { code: 'payment_id_missing', message: 'Identifiant de paiement manquant' }, httpStatus: 0, status: '' };
   const r = await saspay('GET', '/payments/' + encodeURIComponent(id) + '/verify/');
   if (!r.ok) return { error: r.error, httpStatus: r.status, status: '' };
-  // La réponse réelle de SasPay n'est pas documentée dans le dépôt : on lit
-  // les formes connues (plate, imbriquée, enveloppe) sans inventer de champ.
+  // Formes lues : réponse plate documentée (requested_amount,
+  // debited_amount, net_amount, currency, status), enveloppe {success,data}
+  // déjà déballée par saspay(), et variantes imbriquées défensives.
   let d = r.data || {};
   if (d && typeof d === 'object' && !d.status && d.data && typeof d.data === 'object') d = d.data;
   const inner = (d.payment && typeof d.payment === 'object') ? d.payment : (d.checkout_session && typeof d.checkout_session === 'object' ? d.checkout_session : d);
@@ -114,6 +135,34 @@ async function verifyPayment(pid) {
   const status = normalizeStatus(inner.status ?? inner.state ?? inner.payment_status ?? d.status);
   if (!status) return { error: { code: 'provider_status_missing', message: 'Réponse SasPay sans statut' }, httpStatus: r.status, status: '' };
   return { status, net, charged, amount, cur, raw: d, verifiedPid: id };
+}
+// Vérifie une session hébergée en deux temps, selon la documentation
+// officielle : statut de session d'abord, transaction ensuite.
+// La réponse du statut de session ne contient ni montant ni devise :
+// elle ne peut donc jamais activer un abonnement à elle seule.
+async function verifySession(sessionId) {
+  if (!sessionId) return { error: { code: 'payment_id_missing', message: 'Identifiant de session manquant' }, httpStatus: 0, status: '' };
+  const r = await saspay('GET', '/checkout-sessions/' + encodeURIComponent(sessionId) + '/status/');
+  if (!r.ok) return { error: r.error, httpStatus: r.status, status: '' };
+  let d = r.data || {};
+  if (d && typeof d === 'object' && !d.status && d.data && typeof d.data === 'object') d = d.data;
+  const sessionStatus = String(d.status || '').toUpperCase().trim();
+  const txStatus = normalizeStatus(d.transaction_status);
+  const txId = d.transaction_id ? String(d.transaction_id) : '';
+  if (txStatus === 'FAILED') return { status: 'FAILED', sessionStatus, verifiedPid: txId || sessionId };
+  if (txStatus === 'CANCELLED' || sessionStatus === 'CANCELLED' || sessionStatus === 'EXPIRED') return { status: 'CANCELLED', sessionStatus, verifiedPid: txId || sessionId };
+  if (sessionStatus === 'PAID' && txStatus === 'SUCCESS') {
+    if (!txId) return { error: { code: 'provider_transaction_missing', message: 'Session payée sans identifiant de transaction' }, httpStatus: r.status, status: '' };
+    return verifyTransaction(txId);
+  }
+  if (sessionStatus === 'PENDING' || sessionStatus === 'PAID' || txStatus === 'PENDING') return { status: 'PENDING', sessionStatus, verifiedPid: txId || sessionId };
+  if (!sessionStatus && !txStatus) return { error: { code: 'provider_status_missing', message: 'Réponse SasPay sans statut de session' }, httpStatus: r.status, status: '' };
+  return { status: sessionStatus || txStatus, sessionStatus, verifiedPid: txId || sessionId };
+}
+async function verifyPayment(pid) {
+  const raw = String(pid || '');
+  if (raw.startsWith('cs:')) return verifySession(raw.slice(3));
+  return verifyTransaction(raw);
 }
 async function finalize(order, v) {
   if (v.error) { logDiag('verify_error', (v.error && v.error.code) || 'verify_error'); return 'verify_error'; }
@@ -149,4 +198,4 @@ function normalizeMethods(countries, rates) {
   return { countries: cs, networks: out };
 }
 const shape = x => { const l = asList(x); return { type: Array.isArray(x) ? 'array' : typeof x, topKeys: x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).slice(0, 12) : [], count: l.length, itemKeys: l[0] && typeof l[0] === 'object' ? Object.keys(l[0]).slice(0, 20) : [] }; };
-module.exports = { env, keyMode, send, readRaw, readJson, bearer, num, sbFetch, rpc, userFromToken, isAdminToken, getOrder, saspay, fmtAmount, idemKey, webhookIsValid, verifyPayment, finalize, normalizeMethods, shape, asList, logDiag, configStatus, verifyId, normalizeStatus };
+module.exports = { env, keyMode, send, readRaw, readJson, bearer, num, sbFetch, rpc, userFromToken, isAdminToken, getOrder, saspay, fmtAmount, idemKey, webhookIsValid, verifyPayment, verifySession, verifyTransaction, finalize, normalizeMethods, shape, asList, logDiag, configStatus, verifyId, normalizeStatus };

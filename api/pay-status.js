@@ -4,11 +4,15 @@ const last = {};
 // Vérification de secours : elle interroge SasPay et ne livre l'abonnement
 // que sur confirmation réelle (finalize). Le retour du site ou une affirmation
 // de l'utilisateur n'active jamais rien à lui seul.
-// Les paiements hébergés « cs: » sont vérifiés comme les autres : l'identifiant
-// de session (sans préfixe) est interrogé, l'identifiant stocké restant celui
-// que confirm_payment attend. Sans cette vérification, un webhook arrivé trop
-// tôt (vérification encore PENDING) ou jamais arrivé laissait la commande
-// bloquée sur « En attente de confirmation ».
+// Les paiements hébergés « cs: » sont vérifiés en deux temps, selon la
+// documentation officielle SasPay : d'abord le statut de la session
+// (GET /checkout-sessions/{session_id}/status/), puis, si la session est
+// PAID et la transaction SUCCESS, la transaction elle-même
+// (GET /payments/{transaction_id}/verify/) pour les montants et la devise.
+// L'identifiant stocké « cs: » reste celui que confirm_payment attend.
+// Sans cette vérification, un webhook arrivé trop tôt (vérification encore
+// PENDING) ou jamais arrivé laissait la commande bloquée sur
+// « En attente de confirmation ». Aucune activation sans SUCCESS.
 module.exports = async (req, res) => {
   if (req.method !== 'GET') return L.send(res, 405, { error: 'method' });
   const u = await L.userFromToken(L.bearer(req)); if (!u) return L.send(res, 401, { error: 'auth' });

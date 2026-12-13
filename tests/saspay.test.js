@@ -3,7 +3,7 @@
 const test = require('node:test'), assert = require('node:assert'), crypto = require('crypto');
 process.env.SASPAY_ENV = 'sandbox'; process.env.SASPAY_API_KEY = 'sk_test_unit'; process.env.SASPAY_WEBHOOK_SECRET = 'whsec_unit'; process.env.APP_URL = 'https://exemple.test'; process.env.SUPABASE_SERVICE_ROLE_KEY = 'srv_unit'; process.env.SUPABASE_URL = 'https://sb.test';
 const L = require('../api/_lib'), init = require('../api/pay-init'), hook = require('../api/saspay-webhook'), status = require('../api/pay-status'), adm = require('../api/admin-payments-status');
-const db = { orders: [], subs: [], pay: [], ledger: [] }, sas = { calls: [], verify: { status: 'PENDING' }, verifyError: null, n: 0 };
+const db = { orders: [], subs: [], pay: [], ledger: [] }, sas = { calls: [], verify: { status: 'PENDING' }, verifyError: null, session: { status: 'PENDING', transaction_status: 'PENDING', transaction_id: null }, sessionError: null, n: 0 };
 const users = { tokA: { id: 'aaaaaaaa-0000-0000-0000-000000000001', email: 'a@x.y' }, tokB: { id: 'bbbbbbbb-0000-0000-0000-000000000002', email: 'b@x.y' }, tokC: { id: 'cccccccc-0000-0000-0000-000000000003', email: 'c@x.y' }, tokD: { id: 'dddddddd-0000-0000-0000-000000000004', email: 'd@x.y' }, tokE: { id: 'eeeeeeee-0000-0000-0000-000000000005', email: 'e@x.y' } };
 const R = (o, st = 200) => ({ ok: st < 400, status: st, text: async () => JSON.stringify(o) });
 global.fetch = async (url, opts = {}) => {
@@ -11,6 +11,9 @@ global.fetch = async (url, opts = {}) => {
   if (u.host === 'sandbox-api.saspay.me' || u.host === 'api.saspay.me') {
     sas.calls.push({ host: u.host, path: u.pathname, method: opts.method, h: opts.headers, body });
     if (u.pathname.endsWith('/payments/softpay/')) return R({ success: true, data: { id: 'pay_' + (++sas.n), status: 'PENDING', checkout_url: '' } });
+    // Statut de session hébergée : réponse plate documentée, sans enveloppe,
+    // sans montant ni devise (status, transaction_status, transaction_id).
+    if (/\/checkout-sessions\/[^/]+\/status\/$/.test(u.pathname)) { if (sas.sessionError) return R({ success: false, error: sas.sessionError }, sas.sessionError.status || 404); return R(sas.session); }
     if (u.pathname.endsWith('/checkout-sessions/')) return sas.checkoutUrl === null ? R({ success: true, data: { id: 'sess_' + (++sas.n) } }) : R({ success: true, data: { id: 'sess_' + (++sas.n), status: 'PENDING', checkout_url: sas.checkoutUrl || 'https://checkout.test/sess' } });
     if (/\/verify\/$/.test(u.pathname)) { if (sas.verifyError) return R({ success: false, error: sas.verifyError }, sas.verifyError.status || 401); return R({ success: true, data: sas.verify }); }
     return R({ success: true, data: [] });
@@ -129,17 +132,24 @@ test('configuration admin : refusée aux non-admins, ne renvoie jamais la clé',
 /* ---- Corrections SIRBA V16 : paiements hébergés « cs: », webhook absent/en retard, diagnostics ---- */
 const statusCall = (tok, refParam, extra = '') => call(status, { method: 'GET', url: '/api/pay-status?ref=' + refParam + extra, headers: { authorization: 'Bearer ' + tok } });
 
-test('hébergé : init crée une session cs:, renvoie checkout_url, puis pay-status vérifie et active', async () => {
+test('hébergé : init crée une session cs:, puis pay-status vérifie en deux temps (statut de session, puis transaction) et active', async () => {
   process.env.SASPAY_ENABLE_CHECKOUT = '1';
   const a = await call(init, { method: 'POST', headers: { authorization: 'Bearer tokC' }, body: { plan: 'm', mode: 'checkout', terms: true } });
   assert.equal(a.code, 200); assert.ok(a.out.checkout_url.startsWith('https://checkout.test/'));
   const o = db.orders.find(x => x.reference === a.out.order_ref);
   assert.ok(o.provider_payment_id.startsWith('cs:'));
+  const sessId = o.provider_payment_id.slice(3);
   const c = sas.calls.find(x => x.path.endsWith('/checkout-sessions/')); assert.equal(c.body.amount, '4000.00');
+  sas.session = { id: sessId, status: 'PAID', transaction_id: 'pay_session_1', transaction_status: 'SUCCESS' };
   sas.verify = { status: 'SUCCESS', requested_amount: '4000.00', debited_amount: '4000.00', net_amount: '3880.00', currency: 'XOF' };
-  const subsBefore = db.subs.length;
+  const subsBefore = db.subs.length, callsBefore = sas.calls.length;
   const r = await statusCall('tokC', o.reference);
   assert.equal(r.code, 200); assert.equal(r.out.status, 'paid'); assert.equal(r.out.verification, 'activated');
+  const routes = sas.calls.slice(callsBefore).map(x => x.path);
+  assert.ok(routes.some(p => p.endsWith('/checkout-sessions/' + sessId + '/status/')), 'le statut de session doit être interrogé');
+  assert.ok(routes.some(p => p.endsWith('/payments/pay_session_1/verify/')), 'la transaction doit être vérifiée par transaction_id');
+  assert.ok(!routes.some(p => p.includes('/payments/' + sessId + '/verify/')), 'jamais /payments/{session_id}/verify/');
+  assert.ok(o.provider_payment_id.startsWith('cs:'), 'le cs: stocké est conservé pour confirm_payment');
   assert.ok(!JSON.stringify(r.out).includes(o.provider_payment_id), 'pay-status ne doit pas exposer l’identifiant prestataire');
   assert.equal(db.subs.length, subsBefore + 1);
   // Confirmation répétée : une seule activation.
@@ -242,4 +252,130 @@ test('configuration : variables manquantes listées sans jamais exposer de valeu
   assert.equal(cfg.environmentMatchesKey, true);
   assert.ok(!JSON.stringify(cfg).includes('sk_test_unit'));
   assert.ok(!JSON.stringify(cfg).includes('whsec_unit'));
+});
+
+/* ---- Correction sessions hébergées : statut de session puis transaction ---- */
+const mkSessionOrder = sessId => { const o = { id: 'o' + (db.orders.length + 1), user_id: users.tokA.id, plan_id: 'm', amount_xof: 4000, reference: crypto.randomUUID(), currency: 'XOF', status: 'pending', provider_payment_id: 'cs:' + sessId, checkout_url: null }; db.orders.push(o); return o; };
+const goodVerify = { status: 'SUCCESS', requested_amount: '4000.00', debited_amount: '4000.00', net_amount: '3880.00', currency: 'XOF' };
+
+test('session PENDING : pay-status reste en attente, aucune vérification de transaction, aucune activation', async () => {
+  const o = mkSessionOrder('sess_pending');
+  sas.session = { id: 'sess_pending', status: 'PENDING', transaction_status: 'PENDING', transaction_id: null };
+  sas.verify = goodVerify;
+  const subsBefore = db.subs.length, callsBefore = sas.calls.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'pending'); assert.equal(r.out.verification, 'pending');
+  assert.equal(db.subs.length, subsBefore);
+  assert.ok(!sas.calls.slice(callsBefore).some(x => /\/verify\/$/.test(x.path)));
+});
+
+test('session PAID mais transaction PENDING : pas d’activation', async () => {
+  const o = mkSessionOrder('sess_paid_pending');
+  sas.session = { id: 'sess_paid_pending', status: 'PAID', transaction_status: 'PENDING', transaction_id: 'pay_pp' };
+  sas.verify = goodVerify;
+  const subsBefore = db.subs.length, callsBefore = sas.calls.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'pending'); assert.equal(r.out.verification, 'pending');
+  assert.equal(db.subs.length, subsBefore);
+  assert.ok(!sas.calls.slice(callsBefore).some(x => /\/verify\/$/.test(x.path)));
+});
+
+test('session PAID + transaction SUCCESS : activation une seule fois, même en cas de contrôle répété', async () => {
+  const o = mkSessionOrder('sess_paid_ok');
+  sas.session = { id: 'sess_paid_ok', status: 'PAID', transaction_status: 'SUCCESS', transaction_id: 'pay_ok_1' };
+  sas.verify = goodVerify;
+  const subsBefore = db.subs.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'paid'); assert.equal(r.out.verification, 'activated');
+  assert.equal(o.provider_payment_id, 'cs:sess_paid_ok');
+  const r2 = await statusCall('tokA', o.reference, '&refresh=1');
+  assert.equal(r2.out.status, 'paid'); assert.equal(r2.out.verification, 'already_paid');
+  assert.equal(db.subs.length, subsBefore + 1);
+});
+
+test('session PAID + SUCCESS sans transaction_id : pas d’activation, diagnostic', async () => {
+  const o = mkSessionOrder('sess_sans_tx');
+  sas.session = { id: 'sess_sans_tx', status: 'PAID', transaction_status: 'SUCCESS', transaction_id: null };
+  sas.verify = goodVerify;
+  const subsBefore = db.subs.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'pending'); assert.equal(r.out.verification, 'verify_error');
+  assert.equal(db.subs.length, subsBefore);
+});
+
+test('session EXPIRED : commande annulée, aucun accès', async () => {
+  const o = mkSessionOrder('sess_expired');
+  sas.session = { id: 'sess_expired', status: 'EXPIRED', transaction_status: 'PENDING', transaction_id: null };
+  const subsBefore = db.subs.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'cancelled'); assert.equal(r.out.verification, 'cancelled');
+  assert.equal(db.subs.length, subsBefore);
+});
+
+test('session CANCELLED : commande annulée, aucun accès', async () => {
+  const o = mkSessionOrder('sess_cancelled');
+  sas.session = { id: 'sess_cancelled', status: 'CANCELLED', transaction_status: 'CANCELLED', transaction_id: null };
+  const subsBefore = db.subs.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'cancelled'); assert.equal(r.out.verification, 'cancelled');
+  assert.equal(db.subs.length, subsBefore);
+});
+
+test('transaction FAILED via le statut de session : commande failed, aucun accès', async () => {
+  const o = mkSessionOrder('sess_tx_failed');
+  sas.session = { id: 'sess_tx_failed', status: 'PENDING', transaction_status: 'FAILED', transaction_id: 'pay_failed_1' };
+  const subsBefore = db.subs.length;
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'failed'); assert.equal(r.out.verification, 'failed');
+  assert.equal(db.subs.length, subsBefore);
+});
+
+test('statut de session en erreur (clé, session inconnue) : verify_error, commande en attente', async () => {
+  const o = mkSessionOrder('sess_erreur');
+  sas.sessionError = { code: 'not_found', message: 'Session introuvable', status: 404 };
+  const r = await statusCall('tokA', o.reference);
+  assert.equal(r.out.status, 'pending'); assert.equal(r.out.verification, 'verify_error');
+  sas.sessionError = null;
+  sas.session = { status: 'PENDING', transaction_status: 'PENDING', transaction_id: null };
+});
+
+test('webhook : corps modifié après signature = 401, rien n’est activé', async () => {
+  const o = mkSessionOrder('sess_hook_modifie');
+  const rawSigne = JSON.stringify({ event: 'transaction.success', data: { id: 'pay_hook_1', metadata: { order_ref: o.reference } } });
+  const rawEnvoye = JSON.stringify({ event: 'transaction.success', data: { id: 'pay_hook_1', metadata: { order_ref: o.reference } }, extra: true });
+  sas.verify = goodVerify;
+  const subsBefore = db.subs.length;
+  const r = await call(hook, { method: 'POST', headers: sign(rawSigne), body: rawEnvoye });
+  assert.equal(r.code, 401); assert.equal(o.status, 'pending'); assert.equal(db.subs.length, subsBefore);
+});
+
+test('corps brut : readRaw lit le flux exact, jamais JSON.stringify(req.body)', async () => {
+  const flux = '{"event": "transaction.success",  "data": {"id": "pay_x"}}';
+  const req = { body: { event: 'transaction.success', data: { id: 'pay_x' } }, async *[Symbol.asyncIterator]() { yield Buffer.from(flux); } };
+  assert.equal(await L.readRaw(req), flux);
+  assert.notEqual(await L.readRaw({ body: { event: 'transaction.success' } }), JSON.stringify({ event: 'transaction.success' }));
+  assert.equal(await L.readRaw({ body: { event: 'transaction.success' } }), '');
+});
+
+test('webhook : data.reference seule ne sert jamais d’identifiant de transaction', async () => {
+  const raw = JSON.stringify({ event: 'transaction.success', data: { reference: 'TXN-20261213-000001' } });
+  sas.verify = goodVerify;
+  const subsBefore = db.subs.length, callsBefore = sas.calls.length;
+  const r = await call(hook, { method: 'POST', headers: sign(raw), body: raw });
+  assert.equal(r.code, 200); assert.equal(r.out.unmatched, true);
+  assert.equal(db.subs.length, subsBefore);
+  assert.ok(!sas.calls.slice(callsBefore).some(x => x.path.includes('TXN-20261213-000001')));
+});
+
+test('webhook répété : la même notification SUCCESS livrée deux fois n’active qu’une fois', async () => {
+  const o = mkSessionOrder('sess_hook_replay');
+  sas.verify = goodVerify;
+  const raw = JSON.stringify({ event: 'transaction.success', data: { id: 'pay_replay_1', metadata: { order_ref: o.reference } } });
+  const subsBefore = db.subs.length;
+  const r1 = await call(hook, { method: 'POST', headers: sign(raw), body: raw });
+  assert.equal(r1.out.result, 'activated');
+  const r2 = await call(hook, { method: 'POST', headers: sign(raw), body: raw });
+  assert.equal(r2.out.result, 'already_paid');
+  assert.equal(db.subs.length, subsBefore + 1);
+  assert.equal(o.provider_payment_id, 'cs:sess_hook_replay');
 });
